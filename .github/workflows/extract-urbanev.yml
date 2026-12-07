@@ -1,0 +1,77 @@
+name: Extract pinned UrbanEV dataset
+on:
+  push:
+    branches: [extract-urbanev-20261207]
+    paths: ['.github/workflows/extract-urbanev.yml']
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Merge and validate all seven source volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dataset_parts
+          for i in 01 02 03 04 05 06; do
+            test "$(stat -c%s UrbanEVDataset.z$i)" = 47185920
+          done
+          test "$(stat -c%s UrbanEVDataset.zip)" = 37118731
+          zip -s 0 UrbanEVDataset.zip --out "$RUNNER_TEMP/UrbanEVDataset-merged.zip"
+          unzip -tq "$RUNNER_TEMP/UrbanEVDataset-merged.zip"
+      - name: Extract and verify source files without modification
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, stat, zipfile
+          from pathlib import Path, PurePosixPath
+          src = Path(os.environ['RUNNER_TEMP']) / 'UrbanEVDataset-merged.zip'
+          dst = Path('dataset_parts/extracted')
+          assert not dst.exists(), 'Refusing to overwrite existing extraction'
+          dst.mkdir(parents=True)
+          records = []
+          seen = set()
+          limit = 100 * 1024 * 1024
+          with zipfile.ZipFile(src) as z:
+              for entry in z.infolist():
+                  p = PurePosixPath(entry.filename)
+                  assert p.parts and not p.is_absolute() and '..' not in p.parts and '\\' not in entry.filename, entry.filename
+                  assert not any(part.lower() == '.git' for part in p.parts), entry.filename
+                  assert not stat.S_ISLNK(entry.external_attr >> 16), entry.filename
+                  if entry.is_dir():
+                      continue
+                  assert str(p) not in seen, entry.filename
+                  seen.add(str(p))
+                  rec = {'path': str(p), 'bytes': entry.file_size, 'crc32': format(entry.CRC, '08x')}
+                  if entry.file_size > limit:
+                      rec['status'] = 'not_committed_github_100MiB_limit'
+                  else:
+                      f = dst.joinpath(*p.parts)
+                      f.parent.mkdir(parents=True, exist_ok=True)
+                      h = hashlib.sha256()
+                      with z.open(entry) as inp, f.open('xb') as out:
+                          while chunk := inp.read(1024*1024):
+                              h.update(chunk)
+                              out.write(chunk)
+                      assert f.stat().st_size == entry.file_size
+                      rec.update(status='extracted', sha256=h.hexdigest())
+                  records.append(rec)
+          assert records, 'Empty archive'
+          manifest = {'source_commit': 'e29aa29948321de7203b7a969622642f58a62015', 'archive_crc_test': 'passed', 'source_files': len(records), 'extracted_files': sum(r['status']=='extracted' for r in records), 'blocked_files': [r for r in records if r['status']!='extracted'], 'files': records}
+          Path('dataset_parts/extraction_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+          print(json.dumps({k:v for k,v in manifest.items() if k!='files'},ensure_ascii=False))
+          PY
+      - name: Commit extracted files on staging branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -f dataset_parts/extracted dataset_parts/extraction_manifest.json
+          git diff --cached --stat | tail -n 3
+          git commit -m "Extract and validate pinned UrbanEV source data"
+          git push origin HEAD:refs/heads/extract-urbanev-20261207
